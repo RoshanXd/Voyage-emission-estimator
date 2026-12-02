@@ -2,8 +2,13 @@
 
 Run with:  streamlit run app.py
 
-Every external call (searoute, Open-Meteo Marine API) is wrapped in try/except
-with a hardcoded fallback, so the app keeps working offline.
+Every external call (searoute, Open-Meteo marine and weather forecasts) is
+wrapped in try/except with a fallback, so the app keeps working offline.
+
+Weather: the route is split into segments, and each segment gets the forecast
+wave height and wind for the hour the ship is expected to be there. Rough
+conditions either add fuel (ship holds speed) or slow the ship (ship holds
+engine power). Beyond the forecast range, fair weather is assumed.
 
 Visual assets are all open source and embedded in this file: Lucide icons
 (ISC licence), a hand-drawn SVG ship, Inter / Manrope fonts (SIL OFL, set in
@@ -11,6 +16,7 @@ Visual assets are all open source and embedded in this file: Lucide icons
 """
 
 import math
+from datetime import datetime, timedelta, timezone
 
 import altair as alt
 import folium
@@ -23,19 +29,19 @@ from streamlit_folium import st_folium
 # Static data
 # --------------------------------------------------------------------------
 
-# (lat, lon) at the port approach, slightly offshore so the marine API
-# returns sea values. `fallback_wave_m` is a typical significant wave height.
+# (lat, lon) at the port approach, slightly offshore so the sea route and the
+# marine forecast start and end on water.
 PORTS = {
-    "Singapore":       {"lat": 1.22,  "lon": 103.85,  "fallback_wave_m": 0.6},
-    "Port Klang":      {"lat": 2.95,  "lon": 101.30,  "fallback_wave_m": 0.5},
-    "Hong Kong":       {"lat": 22.25, "lon": 114.15,  "fallback_wave_m": 1.0},
-    "Shanghai":        {"lat": 30.62, "lon": 122.10,  "fallback_wave_m": 1.2},
-    "Rotterdam":       {"lat": 52.00, "lon": 3.95,    "fallback_wave_m": 1.5},
-    "Los Angeles":     {"lat": 33.70, "lon": -118.25, "fallback_wave_m": 1.3},
-    "Jebel Ali":       {"lat": 25.03, "lon": 55.00,   "fallback_wave_m": 0.7},
-    "Busan":           {"lat": 35.05, "lon": 129.07,  "fallback_wave_m": 1.1},
-    "Colombo":         {"lat": 6.95,  "lon": 79.82,   "fallback_wave_m": 1.4},
-    "Tanjung Pelepas": {"lat": 1.33,  "lon": 103.54,  "fallback_wave_m": 0.5},
+    "Singapore":       {"lat": 1.22,  "lon": 103.85},
+    "Port Klang":      {"lat": 2.95,  "lon": 101.30},
+    "Hong Kong":       {"lat": 22.25, "lon": 114.15},
+    "Shanghai":        {"lat": 30.62, "lon": 122.10},
+    "Rotterdam":       {"lat": 52.00, "lon": 3.95},
+    "Los Angeles":     {"lat": 33.70, "lon": -118.25},
+    "Jebel Ali":       {"lat": 25.03, "lon": 55.00},
+    "Busan":           {"lat": 35.05, "lon": 129.07},
+    "Colombo":         {"lat": 6.95,  "lon": 79.82},
+    "Tanjung Pelepas": {"lat": 1.33,  "lon": 103.54},
 }
 
 # Design speed (knots) and main-engine fuel burn at design speed (t/day).
@@ -60,9 +66,35 @@ FUEL_TYPES = {
     "LPG (Propane)":                 {"cf": 3.000, "price": 620.0},
 }
 
-WAVE_PENALTY_THRESHOLD_M = 3.0
-WAVE_PENALTY = 0.10
 ROUTE_DETOUR_FACTOR = 1.25  # great-circle → realistic sea distance (fallback only)
+DEFAULT_HIRE_USD_DAY = 15_000.0  # indicative charter hire / daily running cost
+
+# Weather model
+MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+# Open-Meteo's free tier counts every location in a batched request, so keep the
+# point count modest and ask only for the ~10 days the marine forecast covers.
+FORECAST_DAYS = 10
+WEATHER_STEP_NM = 200       # route segment length (≈ 11 h of sailing at 18 kn)
+MAX_WEATHER_POINTS = 40     # one batched request per source, whatever the route length
+
+# Upper limits (exclusive) of Beaufort forces 0–11 in knots; 64 kn and above is force 12.
+BEAUFORT_LIMITS_KN = [1, 4, 7, 11, 17, 22, 28, 34, 41, 48, 56, 64]
+# Upper limits (inclusive) of Douglas sea states 0–8 by wave height in metres; above is 9.
+DOUGLAS_LIMITS_M = [0.0, 0.1, 0.5, 1.25, 2.5, 4.0, 6.0, 9.0, 14.0]
+
+# "Good weather" as commonly defined in charter parties: up to Beaufort 4 and Douglas 3.
+GOOD_WEATHER_MAX_BEAUFORT = 4
+GOOD_WEATHER_MAX_SEA_STATE = 3
+
+# Indicative extra power needed in wind and waves (the larger of the two applies).
+# Levels below the table add nothing; levels above it add 40%.
+FUEL_ADDITION_BY_BEAUFORT = {5: 0.05, 6: 0.10, 7: 0.20, 8: 0.30}
+FUEL_ADDITION_BY_SEA_STATE = {4: 0.05, 5: 0.10, 6: 0.20, 7: 0.30}
+MAX_FUEL_ADDITION = 0.40
+
+HOLD_SPEED = "Holds speed (burns more fuel)"
+HOLD_POWER = "Holds engine power (slows down)"
 
 # Design tokens (kept in sync with .streamlit/config.toml)
 NAVY = "#0B1F33"
@@ -73,6 +105,9 @@ ORANGE = "#EA580C"
 INK = "#0F172A"
 MUTED = "#64748B"
 GRID = "#E2E8F0"
+SLATE = "#94A3B8"
+# Route weather conditions (always shown with a text label as well)
+CONDITION_COLOURS = {"Good": TEAL, "Moderate": "#D97706", "Rough": "#B91C1C", "No forecast": SLATE}
 
 
 # --------------------------------------------------------------------------
@@ -105,23 +140,59 @@ def get_route(origin: str, destination: str):
         return [[o["lat"], o["lon"]], [d["lat"], d["lon"]]], distance, False
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def get_wave_height(port: str):
-    """Return (wave_height_m, is_live) for the port's approach."""
-    p = PORTS[port]
+def sample_route(coords, distance_nm):
+    """Split the route into equal segments; return (segment midpoints, segment length in nm)."""
+    legs = [great_circle_nm(a[0], a[1], b[0], b[1]) for a, b in zip(coords, coords[1:])]
+    total = sum(legs)
+    n = min(MAX_WEATHER_POINTS, max(1, round(distance_nm / WEATHER_STEP_NM)))
+    points = []
+    for i in range(n):
+        target, walked = (i + 0.5) / n * total, 0.0
+        for k, ((lat1, lon1), (lat2, lon2)) in enumerate(zip(coords, coords[1:])):
+            if walked + legs[k] >= target or k == len(legs) - 1:
+                f = (target - walked) / legs[k] if legs[k] else 0.0
+                if lon2 - lon1 > 180:  # crossing the date line
+                    lon2 -= 360
+                elif lon2 - lon1 < -180:
+                    lon2 += 360
+                lon = (lon1 + f * (lon2 - lon1) + 180) % 360 - 180
+                points.append((round(lat1 + f * (lat2 - lat1), 2), round(lon, 2)))
+                break
+            walked += legs[k]
+    return tuple(points), distance_nm / n
+
+
+def _fetch_hourly(url, points, variable, extra=None):
+    """One batched Open-Meteo request; returns [(first hour, values)] per point, or None."""
     try:
         resp = requests.get(
-            "https://marine-api.open-meteo.com/v1/marine",
-            params={"latitude": p["lat"], "longitude": p["lon"], "current": "wave_height"},
-            timeout=6,
+            url,
+            params={
+                "latitude": ",".join(f"{lat:.2f}" for lat, _ in points),
+                "longitude": ",".join(f"{lon:.2f}" for _, lon in points),
+                "hourly": variable, "forecast_days": FORECAST_DAYS, **(extra or {}),
+            },
+            timeout=10,
         )
         resp.raise_for_status()
-        value = resp.json()["current"]["wave_height"]
-        if value is None:
-            raise ValueError("no wave data at this point")
-        return float(value), True
+        data = resp.json()
+        data = data if isinstance(data, list) else [data]
+        if len(data) != len(points):
+            raise ValueError("unexpected number of locations")
+        return [(d["hourly"]["time"][0], d["hourly"][variable]) for d in data]
     except Exception:
-        return p["fallback_wave_m"], False
+        return None
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner=False)
+def get_route_weather(points):
+    """Hourly wave height (m) and wind speed (kn) forecasts for each route point.
+
+    Returns (waves, wind); either is None when that service could not be reached.
+    """
+    waves = _fetch_hourly(MARINE_URL, points, "wave_height")
+    wind = _fetch_hourly(FORECAST_URL, points, "wind_speed_10m", {"wind_speed_unit": "kn"})
+    return waves, wind
 
 
 # --------------------------------------------------------------------------
@@ -138,6 +209,69 @@ def voyage(distance_nm, speed, design_speed, design_fuel, cf, penalty=0.0):
     per_day = daily_fuel(speed, design_speed, design_fuel, penalty)
     fuel = per_day * days
     return {"days": days, "daily_fuel": per_day, "fuel": fuel, "co2": fuel * cf}
+
+
+def beaufort(wind_kn):
+    return next((force for force, limit in enumerate(BEAUFORT_LIMITS_KN) if wind_kn < limit), 12)
+
+
+def sea_state(wave_m):
+    return next((state for state, limit in enumerate(DOUGLAS_LIMITS_M) if wave_m <= limit), 9)
+
+
+def fuel_addition(table, level):
+    if level is None or level < min(table):
+        return 0.0
+    return table.get(level, MAX_FUEL_ADDITION)
+
+
+def forecast_at(series, i, when):
+    """Forecast value for route point i at time `when`, or None outside the forecast."""
+    if series is None:
+        return None
+    first_hour, values = series[i]
+    start = datetime.fromisoformat(first_hour).replace(tzinfo=timezone.utc)
+    idx = int((when - start).total_seconds() // 3600)
+    return values[idx] if 0 <= idx < len(values) else None
+
+
+def sail(points, segment_nm, weather, speed, base_daily_fuel, departure, mode):
+    """Sail the route segment by segment through the forecast.
+
+    Each segment takes the forecast at its midpoint for the hour the ship gets
+    there. Rough weather adds fuel at constant speed (HOLD_SPEED), or cuts speed
+    at constant fuel burn (HOLD_POWER): with power ∝ speed³, extra power demand
+    `a` means speed falls by a factor of (1 + a)^(1/3).
+    """
+    waves, wind = weather
+    t, rows = departure, []
+    for i, (lat, lon) in enumerate(points):
+        midpoint = t + timedelta(hours=segment_nm / speed / 2)
+        wave = forecast_at(waves, i, midpoint)
+        wind_kn = forecast_at(wind, i, midpoint) if wave is not None else None
+        force = beaufort(wind_kn) if wind_kn is not None else None
+        state = sea_state(wave) if wave is not None else None
+        addition = max(fuel_addition(FUEL_ADDITION_BY_BEAUFORT, force),
+                       fuel_addition(FUEL_ADDITION_BY_SEA_STATE, state))
+        if mode == HOLD_POWER:
+            seg_speed, fuel_rate = speed / (1 + addition) ** (1 / 3), base_daily_fuel
+        else:
+            seg_speed, fuel_rate = speed, base_daily_fuel * (1 + addition)
+        hours = segment_nm / seg_speed
+        if wave is None:
+            condition = "No forecast"
+        elif addition == 0:
+            condition = "Good"
+        else:
+            condition = "Moderate" if addition <= 0.10 else "Rough"
+        rows.append({
+            "lat": lat, "lon": lon, "day": (midpoint - departure).total_seconds() / 86400,
+            "wave_m": wave, "wind_kn": wind_kn, "beaufort": force, "sea_state": state,
+            "addition": addition, "speed": seg_speed, "hours": hours,
+            "fuel": fuel_rate * hours / 24, "condition": condition,
+        })
+        t += timedelta(hours=hours)
+    return rows
 
 
 # --------------------------------------------------------------------------
@@ -286,6 +420,17 @@ CSS = f"""
 .side-label {{ font-size: 0.72rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: #5EEAD4; margin: 18px 0 6px; }}
 .side-note {{ font-size: 0.8rem; color: #94A3B8; margin: -4px 0 12px; }}
 
+/* Calm water vs forecast weather table */
+.cmp {{ width: 100%; margin-top: 14px; border-collapse: collapse; background: #FFFFFF; border: 1px solid {GRID}; border-radius: 14px; overflow: hidden; font-size: 0.9rem; }}
+.cmp th {{ text-align: right; font-size: 0.74rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: {MUTED}; background: #F8FAFC; padding: 10px 16px; border-bottom: 1px solid {GRID}; }}
+.cmp th:first-child, .cmp td:first-child {{ text-align: left; }}
+.cmp td {{ text-align: right; padding: 9px 16px; border-bottom: 1px solid {GRID}; color: {INK}; font-variant-numeric: tabular-nums; }}
+.cmp tr:last-child td {{ border-bottom: none; font-weight: 700; }}
+.cmp .up {{ color: #9A3412; font-weight: 600; }}
+.cmp .flat {{ color: {MUTED}; }}
+.conditions {{ display: flex; gap: 16px; flex-wrap: wrap; font-size: 0.8rem; color: {MUTED}; margin-top: 6px; }}
+.conditions i {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }}
+
 .footer {{ margin-top: 30px; padding-top: 16px; border-top: 1px solid {GRID}; color: {MUTED}; font-size: 0.8rem; line-height: 1.6; }}
 .footer a {{ color: {TEAL}; }}
 </style>
@@ -366,6 +511,18 @@ with st.sidebar:
     )
     html(f'<div class="side-note">Design speed: {design_speed:g} kn</div>')
 
+    html('<div class="side-label">Weather</div>')
+    today = datetime.now(timezone.utc).date()
+    departure_date = st.date_input(
+        "Departure date (UTC)", value=today, min_value=today, max_value=today + timedelta(days=60),
+        help="The marine forecast covers about 10 days ahead; later parts of the voyage assume fair weather.",
+    )
+    weather_mode = st.radio(
+        "In rough weather, the ship…", [HOLD_SPEED, HOLD_POWER],
+        help="Holding speed keeps the schedule but burns more fuel. "
+             "Holding engine power keeps daily fuel steady but the ship slows down.",
+    )
+
     html('<div class="side-label">Fuel &amp; prices</div>')
     fuel_name = st.selectbox("Fuel type", list(FUEL_TYPES))
     cf = FUEL_TYPES[fuel_name]["cf"]
@@ -375,6 +532,10 @@ with st.sidebar:
         key=f"fuel_price_{fuel_name}",
     )
     carbon_price = st.number_input("Carbon price (USD/t CO₂)", min_value=0.0, value=80.0, step=5.0)
+    hire_rate = st.number_input(
+        "Daily hire (USD/day)", min_value=0.0, value=DEFAULT_HIRE_USD_DAY, step=500.0,
+        help="Charter hire or daily running cost. Prices the time at sea, including weather delays.",
+    )
 
 if origin == destination:
     html(f"""
@@ -385,15 +546,51 @@ if origin == destination:
 </div><div class="hero-art">{ship_illustration()}</div></div>""")
     st.stop()
 
-with st.spinner("Computing route and fetching sea state…"):
+with st.spinner("Computing the route and fetching the weather forecast…"):
     route_coords, distance_nm, route_live = get_route(origin, destination)
-    wave_m, wave_live = get_wave_height(destination)
+    points, segment_nm = sample_route(route_coords, distance_nm)
+    weather = get_route_weather(points)
+waves_live, wind_live = weather[0] is not None, weather[1] is not None
 
-penalty = WAVE_PENALTY if wave_m > WAVE_PENALTY_THRESHOLD_M else 0.0
-result = voyage(distance_nm, speed, design_speed, design_fuel, cf, penalty)
-fuel_cost = result["fuel"] * fuel_price
-carbon_cost = result["co2"] * carbon_price
-total_cost = fuel_cost + carbon_cost
+now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+departure = max(datetime.combine(departure_date, datetime.min.time(), tzinfo=timezone.utc), now)
+
+
+def scenario(rows):
+    hours = sum(r["hours"] for r in rows)
+    fuel = sum(r["fuel"] for r in rows)
+    co2 = fuel * cf
+    out = {"days": hours / 24, "fuel": fuel, "co2": co2, "fuel_cost": fuel * fuel_price,
+           "carbon_cost": co2 * carbon_price, "hire_cost": hours / 24 * hire_rate}
+    out["total_cost"] = out["fuel_cost"] + out["carbon_cost"] + out["hire_cost"]
+    return out
+
+
+base_daily = daily_fuel(speed, design_speed, design_fuel)
+rows = sail(points, segment_nm, weather, speed, base_daily, departure, weather_mode)
+wx = scenario(rows)
+calm = scenario(sail(points, segment_nm, (None, None), speed, base_daily, departure, weather_mode))
+extra = {k: wx[k] - calm[k] for k in wx}
+
+forecast_rows = [r for r in rows if r["condition"] != "No forecast"]
+forecast_days = sum(r["hours"] for r in forecast_rows) / 24
+hours_by_condition = {c: sum(r["hours"] for r in rows if r["condition"] == c) for c in CONDITION_COLOURS}
+good_share = hours_by_condition["Good"] / (forecast_days * 24) if forecast_rows else None
+worst = max(forecast_rows, key=lambda r: (r["addition"], r["wave_m"]), default=None)
+
+
+def describe(r):
+    text = f"waves of {r['wave_m']:.1f} m (sea state {r['sea_state']})"
+    if r["wind_kn"] is not None:
+        text += f" and winds of {r['wind_kn']:.0f} kn (Beaufort {r['beaufort']})"
+    return text
+
+
+def signed(x, decimals=0, prefix=""):
+    if abs(x) < 0.5 * 10 ** -decimals:
+        return f"{prefix}0"
+    return f"{'+' if x > 0 else '−'}{prefix}{abs(x):,.{decimals}f}"
+
 
 # Hero banner
 html(f"""
@@ -401,74 +598,183 @@ html(f"""
 <div>
 <div class="hero-eyebrow">Voyage planner</div>
 <h1>Voyage Emissions Estimator</h1>
-<p>Sea-route distance, weather-adjusted fuel burn, CO₂ and cost for a single voyage.</p>
+<p>Sea-route distance, forecast weather, fuel burn, CO₂ and cost for a single voyage.</p>
 <div class="route-line"><span>{origin}</span><span class="arrow">⟶</span><span>{destination}</span></div>
 <div class="chips">
 <span class="chip">{icon("ship", 14, "#5EEAD4")} {vessel}</span>
 <span class="chip">{icon("droplet", 14, "#5EEAD4")} {fuel_name}</span>
+<span class="chip">{icon("clock", 14, "#5EEAD4")} Departs {departure:%d %b %Y}</span>
 {status_chip(route_live, "Sea route")}
-{status_chip(wave_live, "Wave data")}
+{status_chip(waves_live, "Wave forecast")}
+{status_chip(wind_live, "Wind forecast")}
 </div>
 </div>
 <div class="hero-art">{ship_illustration()}</div>
 </div>""")
 
-if penalty:
+if not waves_live:
     html(f"""
 <div class="alert">{icon("alert", 20, ORANGE)}
-<div><b>Heavy seas at {destination}.</b> Current wave height is {wave_m:.2f} m, above the {WAVE_PENALTY_THRESHOLD_M:.0f} m threshold, so a {WAVE_PENALTY:.0%} fuel penalty is applied to this voyage.</div>
+<div><b>Weather forecast unavailable.</b> The marine forecast service could not be reached, so this estimate assumes fair weather for the whole voyage.</div>
+</div>""")
+elif not forecast_rows:
+    html(f"""
+<div class="alert">{icon("alert", 20, ORANGE)}
+<div><b>No forecast for these dates.</b> The voyage falls outside the forecast range of about 10 days, so this estimate assumes fair weather for the whole voyage.</div>
+</div>""")
+elif worst["condition"] == "Rough":
+    impact = (f"Holding speed through it adds about {fmt(extra['fuel'])} t of fuel to the voyage."
+              if weather_mode == HOLD_SPEED else
+              f"Holding engine power through it adds about {extra['days']:.1f} days to the voyage.")
+    html(f"""
+<div class="alert">{icon("alert", 20, ORANGE)}
+<div><b>Rough weather is forecast on this route.</b> Conditions reach {describe(worst)} around day {worst['day']:.0f}. {impact}</div>
 </div>""")
 
-wave_tag = (
-    f'<span class="tag warn">{icon("alert", 12)} +{WAVE_PENALTY:.0%} fuel</span>' if penalty
-    else f'<span class="tag ok">{icon("check", 12)} Normal</span>'
-)
+if not forecast_rows:
+    weather_tag = ""
+elif hours_by_condition["Rough"]:
+    weather_tag = f'<span class="tag warn">{icon("alert", 12)} Rough spells</span>'
+elif hours_by_condition["Moderate"]:
+    weather_tag = f'<span class="tag warn">{icon("alert", 12)} Moderate seas</span>'
+else:
+    weather_tag = f'<span class="tag ok">{icon("check", 12)} Good</span>'
 
 html('<div class="section"><div class="section-title">Voyage overview</div>'
-     f'<span>{fmt(distance_nm)} nm at {speed:g} kn</span></div>')
+     f'<span>{fmt(distance_nm)} nm at {speed:g} kn · with forecast weather</span></div>')
 html('<div class="kpis">' + "".join([
     kpi("route", "Distance", fmt(distance_nm), "nm", "Shortest sea route" if route_live else "Estimated (offline)"),
-    kpi("clock", "Voyage time", f"{result['days']:.1f}", "days", f"{result['days'] * 24:,.0f} hours at sea",
+    kpi("clock", "Voyage time", f"{wx['days']:.1f}", "days",
+        f"{signed(extra['days'], 1)} days from weather" if extra["days"] >= 0.05 else "No weather delay",
         tint="#1D4ED8", bg="#E0EAFF"),
-    kpi("waves", "Wave height at destination", f"{wave_m:.2f}", "m",
-        f"Threshold {WAVE_PENALTY_THRESHOLD_M:.0f} m", tint="#0369A1", bg="#E0F2FE", tag=wave_tag),
-    kpi("fuel", "Daily fuel", f"{result['daily_fuel']:.1f}", "t/day",
-        f"{design_fuel:g} t/day at {design_speed:g} kn design", tint="#B45309", bg="#FEF3C7"),
+    kpi("waves", "Good weather on route", f"{good_share:.0%}" if good_share is not None else "—", "",
+        f"of the {forecast_days:.1f} forecast days" if forecast_rows else "No forecast for these dates",
+        tint="#0369A1", bg="#E0F2FE", tag=weather_tag),
+    kpi("fuel", "Average daily fuel", f"{wx['fuel'] / wx['days']:.1f}", "t/day",
+        f"Calm water: {base_daily:.1f} t/day at {speed:g} kn", tint="#B45309", bg="#FEF3C7"),
 ]) + '</div>')
 
 html('<div class="section"><div class="section-title">Emissions &amp; cost</div>'
      f'<span>{fuel_name} · Cf {cf}</span></div>')
 html('<div class="kpis">' + "".join([
-    kpi("droplet", "Total fuel", fmt(result["fuel"]), "t", f"${fuel_price:,.0f} per tonne",
+    kpi("droplet", "Total fuel", fmt(wx["fuel"]), "t", f"${fuel_price:,.0f} per tonne",
         tint="#B45309", bg="#FEF3C7"),
-    kpi("cloud", "CO₂ emitted", fmt(result["co2"]), "t", f"{result['co2'] / distance_nm:.2f} t per nm", dark=True),
-    kpi("dollar", "Fuel cost", f"${fmt(fuel_cost)}", "", "Bunker spend for the voyage", tint=NAVY_2, bg="#E2E8F0"),
-    kpi("leaf", "Carbon cost", f"${fmt(carbon_cost)}", "", f"at ${carbon_price:,.0f} per t CO₂"),
+    kpi("cloud", "CO₂ emitted", fmt(wx["co2"]), "t", f"{wx['co2'] / distance_nm:.2f} t per nm", dark=True),
+    kpi("dollar", "Fuel cost", f"${fmt(wx['fuel_cost'])}", "", "Bunker spend for the voyage", tint=NAVY_2, bg="#E2E8F0"),
+    kpi("leaf", "Carbon cost", f"${fmt(wx['carbon_cost'])}", "", f"at ${carbon_price:,.0f} per t CO₂"),
 ]) + '</div>')
 
-fuel_share = fuel_cost / total_cost if total_cost else 0
+total = wx["total_cost"]
+shares = [(label, wx[key], colour, wx[key] / total if total else 0) for label, key, colour in (
+    ("Fuel", "fuel_cost", NAVY_2), ("Carbon", "carbon_cost", TEAL_LIGHT), ("Hire", "hire_cost", SLATE))]
 html(f"""
 <div class="cost">
 <div class="cost-head">
 <div><div class="kpi-label" style="margin-top:0">Total voyage cost</div>
-<div class="cost-total">${fmt(total_cost)}</div></div>
-<div class="kpi-sub">${total_cost / max(result['days'], 1e-9):,.0f} per day · ${total_cost / distance_nm:,.0f} per nm</div>
+<div class="cost-total">${fmt(total)}</div></div>
+<div class="kpi-sub">${total / max(wx['days'], 1e-9):,.0f} per day · ${total / distance_nm:,.0f} per nm · hire at ${hire_rate:,.0f}/day</div>
 </div>
-<div class="bar" role="img" aria-label="Fuel {fuel_share:.0%}, carbon {1 - fuel_share:.0%}">
-<div style="width:{fuel_share * 100:.2f}%;background:{NAVY_2}"></div>
-<div style="width:{(1 - fuel_share) * 100:.2f}%;background:{TEAL_LIGHT}"></div>
+<div class="bar" role="img" aria-label="{', '.join(f'{label} {share:.0%}' for label, _, _, share in shares)}">
+{''.join(f'<div style="width:{share * 100:.2f}%;background:{colour}"></div>' for _, _, colour, share in shares)}
 </div>
 <div class="legend">
-<div><i style="background:{NAVY_2}"></i>Fuel <b class="num">${fmt(fuel_cost)}</b><span>{fuel_share:.0%}</span></div>
-<div><i style="background:{TEAL_LIGHT}"></i>Carbon <b class="num">${fmt(carbon_cost)}</b><span>{1 - fuel_share:.0%}</span></div>
+{''.join(f'<div><i style="background:{colour}"></i>{label} <b class="num">${fmt(value)}</b><span>{share:.0%}</span></div>'
+         for label, value, colour, share in shares)}
 </div>
 </div>""")
+
+# Weather impact
+html('<div class="section"><div class="section-title">Weather impact</div>'
+     f'<span>Departing {departure:%d %b %Y %H:%M} UTC · forecast covers {forecast_days:.1f} of {wx["days"]:.1f} days'
+     f' · ship {weather_mode.split(" (")[0].lower()}</span></div>')
+html('<div class="kpis">' + "".join([
+    kpi("fuel", "Extra fuel", signed(extra["fuel"]), "t",
+        f"{extra['fuel'] / calm['fuel']:+.1%} vs calm water", tint="#B45309", bg="#FEF3C7"),
+    kpi("cloud", "Extra CO₂", signed(extra["co2"]), "t",
+        f"{signed(extra['carbon_cost'], prefix='$')} in carbon cost"),
+    kpi("clock", "Extra time at sea", signed(extra["days"], 1), "days",
+        "Speed held, so the schedule is unchanged" if weather_mode == HOLD_SPEED
+        else f"{signed(extra['hire_cost'], prefix='$')} in hire", tint="#1D4ED8", bg="#E0EAFF"),
+    kpi("dollar", "Extra voyage cost", signed(extra["total_cost"], prefix="$"), "",
+        f"{extra['total_cost'] / calm['total_cost']:+.1%} on the total voyage cost", tint=NAVY_2, bg="#E2E8F0"),
+]) + '</div>')
+
+
+def change_cell(diff, base, decimals=0, money=False):
+    if abs(diff) < 0.5 * 10 ** -decimals:
+        return '<td class="flat">No change</td>'
+    pct = f" ({diff / base:+.1%})" if base else ""
+    return f'<td class="up">{signed(diff, decimals, "$" if money else "")}{pct}</td>'
+
+
+table_rows = [
+    ("Time at sea (days)", "days", 2, False), ("Fuel (t)", "fuel", 0, False), ("CO₂ (t)", "co2", 0, False),
+    ("Fuel cost", "fuel_cost", 0, True), ("Carbon cost", "carbon_cost", 0, True),
+    ("Hire cost", "hire_cost", 0, True), ("Total voyage cost", "total_cost", 0, True),
+]
+html('<table class="cmp"><tr><th>Metric</th><th>Calm water</th><th>With forecast weather</th><th>Change</th></tr>'
+     + "".join(
+         f'<tr><td>{label}</td><td>{"$" if money else ""}{fmt(calm[key], d)}</td>'
+         f'<td>{"$" if money else ""}{fmt(wx[key], d)}</td>{change_cell(extra[key], calm[key], d, money)}</tr>'
+         for label, key, d, money in table_rows)
+     + '</table>')
+
+AXIS_STYLE = dict(labelColor=MUTED, titleColor=MUTED, labelFontSize=11, titleFontSize=12, titleFontWeight=500,
+                  gridColor=GRID, domainColor=GRID, tickColor=GRID)
+
+
+def styled(chart, height):
+    return (chart.properties(height=height).configure(font="Inter").configure_view(stroke=None)
+            .configure_axis(**AXIS_STYLE).configure_axisX(grid=False)
+            .configure_legend(labelColor=INK, labelFontSize=12, symbolSize=90))
+
+
+def weather_chart(df, field, title, limit):
+    conditions = ["Good", "Moderate", "Rough"]
+    x = alt.X("Day:Q", title="Day of voyage", scale=alt.Scale(domain=[0, max(df["Day"].max(), 1)]))
+    base = alt.Chart(df).encode(x=x, y=alt.Y(f"{field}:Q", title=title))
+    line = base.mark_line(color=SLATE, strokeWidth=1.5)
+    dots = base.mark_circle(size=80, opacity=1, stroke="white", strokeWidth=1.5).encode(
+        color=alt.Color("Condition:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=conditions, range=[CONDITION_COLOURS[c] for c in conditions])),
+        tooltip=[alt.Tooltip("Day:Q", format=".1f"), alt.Tooltip("Wave height (m):Q", format=".1f"),
+                 "Sea state:Q", alt.Tooltip("Wind (kn):Q", format=".0f"), "Beaufort:Q", "Condition:N"],
+    )
+    rule_df = pd.DataFrame({field: [limit]})
+    rule = alt.Chart(rule_df).mark_rule(color=MUTED, strokeDash=[4, 4]).encode(y=f"{field}:Q")
+    return styled(line + rule + dots, 230)
+
+
+st.write("")
+if forecast_rows:
+    wdf = pd.DataFrame([{
+        "Day": r["day"], "Wave height (m)": r["wave_m"], "Sea state": r["sea_state"],
+        "Wind (kn)": r["wind_kn"], "Beaufort": r["beaufort"], "Condition": r["condition"],
+    } for r in forecast_rows])
+    wave_col, wind_col = st.columns(2, gap="medium")
+    with wave_col, st.container(border=True):
+        html(f'<div class="panel-title">{icon("waves", 18, TEAL)} Wave height along the voyage</div>'
+             '<div class="panel-sub">Forecast for the hour the ship reaches each segment. '
+             'Dashed line: good-weather limit, sea state 3 (1.25 m).</div>')
+        st.altair_chart(weather_chart(wdf, "Wave height (m)", "Wave height (m)", 1.25), width="stretch")
+    with wind_col, st.container(border=True):
+        html(f'<div class="panel-title">{icon("cloud", 18, TEAL)} Wind speed along the voyage</div>'
+             '<div class="panel-sub">Forecast for the hour the ship reaches each segment. '
+             'Dashed line: good-weather limit, Beaufort 4 (up to 16 kn).</div>')
+        if wdf["Wind (kn)"].notna().any():
+            st.altair_chart(weather_chart(wdf.dropna(subset=["Wind (kn)"]), "Wind (kn)", "Wind speed (knots)", 17),
+                            width="stretch")
+        else:
+            st.caption("The wind forecast could not be reached, so conditions are judged on wave height only.")
+    if forecast_days < wx["days"] - 0.05:
+        st.caption(f"The forecast covers the first {forecast_days:.1f} days of the voyage. "
+                   "The remaining days assume fair weather, so the true weather effect may be larger.")
 
 st.write("")
 map_col, chart_col = st.columns([1.15, 1], gap="medium")
 
 with map_col, st.container(border=True):
-    html(f'<div class="panel-title">{icon("map", 18, TEAL)} Route</div>'
+    html(f'<div class="panel-title">{icon("map", 18, TEAL)} Route and forecast conditions</div>'
          f'<div class="panel-sub">{origin} to {destination} · {fmt(distance_nm)} nm'
          f'{"" if route_live else " · straight-line estimate"}</div>')
     mid = route_coords[len(route_coords) // 2]
@@ -479,10 +785,18 @@ with map_col, st.container(border=True):
     ))
     folium.PolyLine(route_coords, color="#FFFFFF", weight=7, opacity=0.9).add_to(fmap)
     folium.PolyLine(
-        route_coords, color=TEAL, weight=4, opacity=1,
+        route_coords, color=NAVY_2, weight=3, opacity=0.8,
         dash_array=None if route_live else "8 6",
         tooltip=f"{origin} → {destination}: {fmt(distance_nm)} nm",
     ).add_to(fmap)
+    for r in rows:
+        tip = f"Day {r['day']:.1f}: {r['condition']}"
+        if r["wave_m"] is not None:
+            tip += f" · {describe(r)}"
+        folium.CircleMarker(
+            [r["lat"], r["lon"]], radius=5, color="#FFFFFF", weight=1.5,
+            fill=True, fill_color=CONDITION_COLOURS[r["condition"]], fill_opacity=1, tooltip=tip,
+        ).add_to(fmap)
     for name, colour in ((origin, NAVY_2), (destination, ORANGE)):
         p = PORTS[name]
         folium.CircleMarker(
@@ -500,105 +814,115 @@ with map_col, st.container(border=True):
         ).add_to(fmap)
     fmap.fit_bounds(route_coords, padding=(30, 30))
     st_folium(fmap, height=400, use_container_width=True, returned_objects=[])
+    html('<div class="conditions">' + "".join(
+        f'<span><i style="background:{CONDITION_COLOURS[c]}"></i>{c} · {hours_by_condition[c] / 24:.1f} days</span>'
+        for c in CONDITION_COLOURS if hours_by_condition[c]) + '</div>')
 
 with chart_col, st.container(border=True):
     html(f'<div class="panel-title">{icon("chart", 18, TEAL)} CO₂ vs speed</div>'
-         '<div class="panel-sub">Voyage CO₂ across speeds; hover for values</div>')
-    speeds = [s / 2 for s in range(16, 49)]  # 8.0 … 24.0 kn
-    df = pd.DataFrame(
-        [{"Speed (kn)": s, "CO₂ (t)": voyage(distance_nm, s, design_speed, design_fuel, cf, penalty)["co2"],
-          "Days": distance_nm / (s * 24)} for s in speeds]
-    )
-    tooltip = [
-        alt.Tooltip("Speed (kn):Q", format=".1f"),
-        alt.Tooltip("CO₂ (t):Q", format=",.0f"),
-        alt.Tooltip("Days:Q", format=".1f"),
-    ]
+         '<div class="panel-sub">Voyage CO₂ across speeds, in calm water and with forecast weather</div>')
+    curve = []
+    for s in [s / 2 for s in range(16, 49)]:  # 8.0 … 24.0 kn
+        s_daily = daily_fuel(s, design_speed, design_fuel)
+        for label, w in (("Calm water", (None, None)), ("With forecast weather", weather)):
+            sc = scenario(sail(points, segment_nm, w, s, s_daily, departure, weather_mode))
+            curve.append({"Speed (kn)": s, "CO₂ (t)": sc["co2"], "Days": sc["days"], "Scenario": label})
+    df = pd.DataFrame(curve)
+    scenarios = ["Calm water", "With forecast weather"]
     x = alt.X("Speed (kn):Q", scale=alt.Scale(domain=[8, 24]), title="Speed (knots)")
     y = alt.Y("CO₂ (t):Q", title="CO₂ (tonnes)", axis=alt.Axis(format=",.0f"))
     base = alt.Chart(df).encode(x=x, y=y)
-    area = base.mark_area(
-        color=alt.Gradient(
-            gradient="linear", x1=1, x2=1, y1=1, y2=0,
-            stops=[alt.GradientStop(color="rgba(20,184,166,0.02)", offset=0),
-                   alt.GradientStop(color="rgba(20,184,166,0.22)", offset=1)],
-        )
+    lines = base.mark_line(strokeWidth=2.5).encode(
+        color=alt.Color("Scenario:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=scenarios, range=[SLATE, TEAL])),
+        strokeDash=alt.StrokeDash("Scenario:N", legend=None,
+                                  scale=alt.Scale(domain=scenarios, range=[[5, 4], [1, 0]])),
     )
-    line = base.mark_line(color=TEAL, strokeWidth=2.5)
     hover = alt.selection_point(fields=["Speed (kn)"], nearest=True, on="pointerover", empty=False)
-    points = base.mark_point(size=90, filled=True, color=TEAL, stroke="white", strokeWidth=2).encode(
-        opacity=alt.condition(hover, alt.value(1), alt.value(0)), tooltip=tooltip,
+    points_layer = base.mark_point(size=80, filled=True, stroke="white", strokeWidth=2).encode(
+        color=alt.Color("Scenario:N", scale=alt.Scale(domain=scenarios, range=[SLATE, TEAL]), legend=None),
+        opacity=alt.condition(hover, alt.value(1), alt.value(0)),
+        tooltip=["Scenario:N", alt.Tooltip("Speed (kn):Q", format=".1f"),
+                 alt.Tooltip("CO₂ (t):Q", format=",.0f"), alt.Tooltip("Days:Q", format=".1f")],
     ).add_params(hover)
     design_rule = alt.Chart(pd.DataFrame([{"Speed (kn)": design_speed}])).mark_rule(
-        color="#94A3B8", strokeDash=[4, 4]
+        color=SLATE, strokeDash=[4, 4]
     ).encode(x="Speed (kn):Q")
     design_label = alt.Chart(pd.DataFrame([{"Speed (kn)": design_speed}])).mark_text(
         align="left", dx=5, y=8, color=MUTED, fontSize=11, text="Design speed",
     ).encode(x="Speed (kn):Q")
-    current = alt.Chart(pd.DataFrame([{"Speed (kn)": speed, "CO₂ (t)": result["co2"]}])).encode(
+    current = alt.Chart(pd.DataFrame([{"Speed (kn)": speed, "CO₂ (t)": wx["co2"]}])).encode(
         x="Speed (kn):Q", y="CO₂ (t):Q",
     )
     current_dot = current.mark_point(size=150, filled=True, color=ORANGE, stroke="white", strokeWidth=2.5, opacity=1)
     current_label = current.mark_text(
         align="right", dx=-12, dy=-12, fontWeight=700, fontSize=12, color=INK,
-    ).encode(text=alt.value(f"{speed:g} kn · {fmt(result['co2'])} t"))
-    chart = (
-        (area + line + design_rule + design_label + points + current_dot + current_label)
-        .properties(height=360)
-        .configure(font="Inter")
-        .configure_view(stroke=None)
-        .configure_axis(
-            labelColor=MUTED, titleColor=MUTED, labelFontSize=11, titleFontSize=12, titleFontWeight=500,
-            gridColor=GRID, domainColor=GRID, tickColor=GRID,
-        )
-        .configure_axisX(grid=False)
-    )
-    st.altair_chart(chart, width="stretch")
-    st.caption("Fuel per day scales with speed³, but slower ships sail longer, so voyage CO₂ scales roughly with speed².")
+    ).encode(text=alt.value(f"{speed:g} kn · {fmt(wx['co2'])} t"))
+    st.altair_chart(styled(lines + design_rule + design_label + points_layer + current_dot + current_label, 360),
+                    width="stretch")
+    st.caption("The weather line re-runs the forecast at every speed, because a different speed puts the ship "
+               "in different places at different times.")
 
 st.write("")
 summary = pd.DataFrame([
     ("Origin", origin), ("Destination", destination), ("Vessel", vessel),
+    ("Departure (UTC)", f"{departure:%Y-%m-%d %H:%M}"), ("Rough-weather response", weather_mode),
     ("Speed (kn)", speed), ("Design speed (kn)", design_speed),
     ("Fuel at design speed (t/day)", design_fuel), ("Fuel type", fuel_name), ("IMO CO2 factor", cf),
-    ("Distance (nm)", round(distance_nm, 1)), ("Voyage time (days)", round(result["days"], 2)),
-    ("Wave height at destination (m)", round(wave_m, 2)), ("Weather penalty", f"{penalty:.0%}"),
-    ("Daily fuel (t/day)", round(result["daily_fuel"], 2)), ("Total fuel (t)", round(result["fuel"], 1)),
-    ("CO2 emitted (t)", round(result["co2"], 1)), ("Fuel price (USD/t)", fuel_price),
-    ("Carbon price (USD/t CO2)", carbon_price), ("Fuel cost (USD)", round(fuel_cost)),
-    ("Carbon cost (USD)", round(carbon_cost)), ("Total cost (USD)", round(total_cost)),
+    ("Fuel price (USD/t)", fuel_price), ("Carbon price (USD/t CO2)", carbon_price), ("Daily hire (USD/day)", hire_rate),
+    ("Distance (nm)", round(distance_nm, 1)),
+    ("Forecast coverage (days)", round(forecast_days, 2)),
+    ("Good-weather share of forecast time", f"{good_share:.0%}" if good_share is not None else "n/a"),
+    *[(f"{label} – calm water", round(calm[key], d)) for label, key, d, _ in table_rows],
+    *[(f"{label} – with forecast weather", round(wx[key], d)) for label, key, d, _ in table_rows],
     ("Route data", "live" if route_live else "offline fallback"),
-    ("Wave data", "live" if wave_live else "offline fallback"),
+    ("Wave forecast", "live" if waves_live else "offline fallback"),
+    ("Wind forecast", "live" if wind_live else "offline fallback"),
 ], columns=["Item", "Value"])
+segments = pd.DataFrame([{
+    "Segment": i + 1, "Latitude": r["lat"], "Longitude": r["lon"], "Day of voyage": round(r["day"], 2),
+    "Wave height (m)": r["wave_m"], "Sea state (Douglas)": r["sea_state"],
+    "Wind (kn)": None if r["wind_kn"] is None else round(r["wind_kn"], 1), "Beaufort": r["beaufort"],
+    "Condition": r["condition"], "Fuel addition": f"{r['addition']:.0%}",
+    "Speed (kn)": round(r["speed"], 2), "Hours": round(r["hours"], 2), "Fuel (t)": round(r["fuel"], 2),
+} for i, r in enumerate(rows)])
 
-dl_col, info_col = st.columns([1, 3], vertical_alignment="center")
+slug = f"{origin}_{destination}".replace(" ", "_").lower()
+dl_col, seg_col, info_col = st.columns([1, 1, 2], vertical_alignment="center")
 dl_col.download_button(
-    "Download voyage report",
-    summary.to_csv(index=False).encode("utf-8"),
-    file_name=f"voyage_{origin}_{destination}.csv".replace(" ", "_").lower(),
-    mime="text/csv", type="primary", icon=":material/download:", width="stretch",
+    "Download voyage report", summary.to_csv(index=False).encode("utf-8"),
+    file_name=f"voyage_{slug}.csv", mime="text/csv", type="primary", icon=":material/download:", width="stretch",
 )
-info_col.caption("CSV with every input, result and data source for this voyage.")
+seg_col.download_button(
+    "Download route weather", segments.to_csv(index=False).encode("utf-8"),
+    file_name=f"route_weather_{slug}.csv", mime="text/csv", icon=":material/table:", width="stretch",
+)
+info_col.caption("The voyage report holds every input, result and data source. "
+                 "The route weather file lists each segment’s forecast, condition, speed and fuel.")
 
 with st.expander("How it's calculated", icon=":material/functions:"):
     st.markdown(
         f"""
 - **Distance**: `searoute` shortest sea path (fallback: great-circle × {ROUTE_DETOUR_FACTOR}).
-- **Daily fuel** (cube law): `design_fuel × (speed / design_speed)³` = {design_fuel:g} × ({speed:g} / {design_speed:g})³
-  {"× 1.10 weather penalty" if penalty else ""} = **{result['daily_fuel']:.1f} t/day**
-- **Days at sea**: `distance / (speed × 24)` = {fmt(distance_nm)} / ({speed:g} × 24) = **{result['days']:.2f}**
-- **Total fuel**: `daily × days` = **{fmt(result['fuel'], 1)} t**
-- **CO₂**: `fuel × Cf` = {fmt(result['fuel'], 1)} × {cf} = **{fmt(result['co2'], 1)} t**
-- **Costs**: fuel × ${fuel_price:,.0f}/t, CO₂ × ${carbon_price:,.0f}/t
-- **Weather**: if current wave height at the destination > {WAVE_PENALTY_THRESHOLD_M:.0f} m, +{WAVE_PENALTY:.0%} fuel.
+- **Calm-water daily fuel** (cube law): `design_fuel × (speed / design_speed)³` = {design_fuel:g} × ({speed:g} / {design_speed:g})³ = **{base_daily:.1f} t/day**.
+- **Route weather**: the route is split into {len(points)} segments of about {segment_nm:,.0f} nm. Each segment takes the forecast
+  wave height (Open-Meteo Marine) and wind speed (Open-Meteo Forecast) at its midpoint, for the hour the ship is expected there.
+- **Conditions**: wind is converted to the Beaufort scale and waves to the Douglas sea state scale. Good weather means up to
+  Beaufort {GOOD_WEATHER_MAX_BEAUFORT} and sea state {GOOD_WEATHER_MAX_SEA_STATE}, as commonly defined in charter parties.
+- **Extra power in rough weather** (indicative): Beaufort 5 / sea state 4 → +5%, 6 / 5 → +10%, 7 / 6 → +20%, 8 / 7 → +30%,
+  above that +{MAX_FUEL_ADDITION:.0%}. The larger of the wind and wave figures applies.
+- **Ship holds speed**: the segment burns `daily fuel × (1 + extra power)`; time is unchanged.
+- **Ship holds engine power**: daily fuel is unchanged, but speed falls to `speed ÷ (1 + extra power)^(1/3)`, so the segment takes longer.
+- **Beyond the forecast** (about 10 days) or if the forecast is unavailable, fair weather is assumed.
+- **CO₂**: `fuel × Cf` ({cf}). **Costs**: fuel × ${fuel_price:,.0f}/t, CO₂ × ${carbon_price:,.0f}/t, days × ${hire_rate:,.0f} hire.
 """
     )
 
 html(f"""
 <div class="footer">
 Data: sea routes from <a href="https://github.com/genthalili/searoute-py" target="_blank">searoute</a> (Apache-2.0) ·
-wave height from <a href="https://open-meteo.com/en/docs/marine-weather-api" target="_blank">Open-Meteo Marine API</a> (CC BY 4.0) ·
+wave and wind forecasts from <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a> (CC BY 4.0) ·
 map © <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors ·
 icons <a href="https://lucide.dev" target="_blank">Lucide</a> (ISC) · fonts Inter &amp; Manrope (SIL OFL).<br>
-CO₂ factors per IMO MEPC.308(73). Vessel presets and prices are indicative defaults; adjust them in the sidebar.
+CO₂ factors per IMO MEPC.308(73). Vessel presets, prices, hire and the weather fuel additions are indicative defaults; adjust them in the sidebar.
 </div>""")
